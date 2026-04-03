@@ -193,3 +193,29 @@ rand = JS.global[:Math].random # JS::Object(0.123456789)
 rand.to_i # => 0
 rand.to_f # => 0.123456789
 ```
+
+## Use Ruby globals from JavaScript
+
+You can expose top-level Ruby values/functions through `vm.globals`:
+
+```javascript
+vm.globals.set("answer", 42);
+console.log(vm.globals.get("answer")); // 42
+console.log(vm.eval("answer + 1").toString()); // "43"
+
+vm.globals.set("sum", (a, b) => a + b);
+console.log(vm.eval("sum(1, 2)").toString()); // "3"
+```
+
+Closures/procs are passed across JS↔Ruby boundaries:
+
+```javascript
+vm.globals.set("invoke", (fn) => fn(21));
+console.log(vm.eval("invoke { |n| n * 2 }").toString()); // "42"
+
+vm.globals.set("make_counter", (start) => {
+  let n = start;
+  return () => ++n;
+});
+console.log(vm.eval("c = make_counter(10); [c.call, c.call]").toString()); // "[11, 12]"
+```

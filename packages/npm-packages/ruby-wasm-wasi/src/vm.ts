@@ -91,6 +91,13 @@ export type RubyInitModuleOptions = {
 
 export type RubyInitOptions = RubyInitComponentOptions | RubyInitModuleOptions;
 
+export type RubyVMGlobals = {
+  set(name: string, value: any): void;
+  get(name: string): any;
+  has(name: string): boolean;
+  delete(name: string): boolean;
+};
+
 /**
  * A Ruby VM instance
  * @see {@link RubyVM.instantiateComponent} and {@link RubyVM.instantiateModule} to create a new instance
@@ -107,6 +114,19 @@ export class RubyVM {
   private interfaceState: RbAbiInterfaceState = {
     hasJSFrameAfterRbFrame: false,
   };
+  private globalFunctionRegistry: Map<string, (...args: any[]) => any> = new Map();
+  private globalsHelper: RbValue | null = null;
+  private globalsHelperInitialized: boolean = false;
+
+  /**
+   * Access Ruby top-level globals ergonomically from JavaScript.
+   *
+   * - `set(name, value)` sets a top-level value or function.
+   * - `get(name)` gets a previously set value/function. Missing keys return `undefined`.
+   * - `has(name)` checks if a value/function exists.
+   * - `delete(name)` removes a value/function and returns whether anything was removed.
+   */
+  readonly globals: RubyVMGlobals;
 
   /**
    * Instantiate a Ruby VM with the given WebAssembly Core module with WASI Preview 1 implementation.
@@ -288,6 +308,54 @@ export class RubyVM {
     this.guest = proxyExports(binding ?? new LegacyBinding());
     this.transport = new JsValueTransport();
     this.exceptionFormatter = new RbExceptionFormatter();
+    this.globals = {
+      set: (name: string, value: any) => {
+        this.validateGlobalName(name);
+        const helper = this.getGlobalsHelper();
+        if (typeof value === "function") {
+          helper.call("delete_var", this.wrap(name));
+          this.globalFunctionRegistry.set(name, value);
+          helper.call("define_function", this.wrap(name));
+          return;
+        }
+        if (this.globalFunctionRegistry.has(name)) {
+          this.globalFunctionRegistry.delete(name);
+          helper.call("remove_function", this.wrap(name));
+        }
+        helper.call("set_var", this.wrap(name), this.wrap(value));
+      },
+      get: (name: string) => {
+        this.validateGlobalName(name);
+        const helper = this.getGlobalsHelper();
+        const fn = this.globalFunctionRegistry.get(name);
+        if (fn) {
+          return fn;
+        }
+        const found = helper.call("has_var?", this.wrap(name)).toString() === "true";
+        if (!found) {
+          return undefined;
+        }
+        return helper.call("get_var", this.wrap(name)).toJS();
+      },
+      has: (name: string) => {
+        this.validateGlobalName(name);
+        const helper = this.getGlobalsHelper();
+        if (this.globalFunctionRegistry.has(name)) {
+          return true;
+        }
+        return helper.call("has_var?", this.wrap(name)).toString() === "true";
+      },
+      delete: (name: string) => {
+        this.validateGlobalName(name);
+        const helper = this.getGlobalsHelper();
+        if (this.globalFunctionRegistry.has(name)) {
+          this.globalFunctionRegistry.delete(name);
+          helper.call("remove_function", this.wrap(name));
+          return true;
+        }
+        return helper.call("delete_var", this.wrap(name)).toString() === "true";
+      },
+    };
   }
 
   private static async _instantiate(
@@ -631,6 +699,92 @@ export class RubyVM {
    */
   wrap(value: any): RbValue {
     return this.transport.importJsValue(value, this);
+  }
+
+  private validateGlobalName(name: string) {
+    if (typeof name !== "string" || name.length === 0) {
+      throw new TypeError("vm.globals.* name must be a non-empty string");
+    }
+  }
+
+  private getGlobalsHelper(): RbValue {
+    this.ensureGlobalsHelper();
+    return this.globalsHelper!;
+  }
+
+  private ensureGlobalsHelper() {
+    if (this.globalsHelperInitialized) {
+      return;
+    }
+
+    const bridge = {
+      __invoke_function__: (name: string, args: any[]) => {
+        const fn = this.globalFunctionRegistry.get(name);
+        if (!fn) {
+          throw new Error(`Unknown function: ${name}`);
+        }
+        return fn(...args);
+      },
+    };
+
+    this.eval(`
+      require "js"
+      module ::JS
+        module RubyWasmHostGlobals
+          @__rbwasm_host_globals_values__ = {}
+          @__rbwasm_host_globals_functions__ = {}
+
+          class << self
+            attr_accessor :bridge
+
+            def set_var(name, js_value)
+              @__rbwasm_host_globals_values__[name] = true
+              TOPLEVEL_BINDING.local_variable_set(name.to_sym, js_value)
+              js_value
+            end
+
+            def get_var(name)
+              return nil unless @__rbwasm_host_globals_values__.key?(name)
+              TOPLEVEL_BINDING.local_variable_get(name.to_sym)
+            end
+
+            def has_var?(name)
+              @__rbwasm_host_globals_values__.key?(name)
+            end
+
+            def delete_var(name)
+              existed = @__rbwasm_host_globals_values__.delete(name)
+              return false unless existed
+              TOPLEVEL_BINDING.local_variable_set(name.to_sym, nil)
+              true
+            end
+
+            def define_function(name)
+              @__rbwasm_host_globals_functions__[name] = true
+              Object.send(:define_method, name.to_sym) do |*args, &block|
+                forwarded = block ? args + [block] : args
+                ::JS::RubyWasmHostGlobals.bridge.__invoke_function__(name, forwarded)
+              end
+              true
+            end
+
+            def remove_function(name)
+              existed = @__rbwasm_host_globals_functions__.delete(name)
+              return false unless existed
+              if Object.instance_methods(false).include?(name.to_sym)
+                Object.send(:remove_method, name.to_sym)
+              end
+              true
+            end
+          end
+        end
+      end
+    `);
+
+    const helper = this.eval("::JS::RubyWasmHostGlobals");
+    helper.call("bridge=", this.wrap(bridge));
+    this.globalsHelper = helper;
+    this.globalsHelperInitialized = true;
   }
 
   /** @private */
