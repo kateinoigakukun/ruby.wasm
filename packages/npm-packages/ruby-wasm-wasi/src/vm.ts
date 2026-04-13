@@ -108,7 +108,7 @@ export class RubyVM {
     hasJSFrameAfterRbFrame: false,
   };
   private state: VmExecutionState = "idle";
-  readonly jspi: JspiSupport = new JspiSupport();
+  readonly isJSPIAvailable: boolean;
 
   /**
    * Instantiate a Ruby VM with the given WebAssembly Core module with WASI Preview 1 implementation.
@@ -290,6 +290,7 @@ export class RubyVM {
     this.guest = proxyExports(binding ?? new LegacyBinding());
     this.transport = new JsValueTransport();
     this.exceptionFormatter = new RbExceptionFormatter();
+    this.isJSPIAvailable = "Suspending" in WebAssembly && "promising" in WebAssembly;
   }
 
   private static async _instantiate(
@@ -401,7 +402,7 @@ export class RubyVM {
   }
 
   private installJspiImportWrappers(imports: WebAssembly.Imports) {
-    if (!this.jspi.available) return;
+    if (!this.isJSPIAvailable) return;
     const hostImports = imports["rb-js-abi-host"] as Record<string, any> | undefined;
     if (!hostImports) return;
 
@@ -449,11 +450,11 @@ export class RubyVM {
     this.assertEntryAllowed("async");
     this.state = "running";
     const global: any = globalThis as any;
-    if (this.jspi.available) global.__ruby_wasm_jspi_entry = true;
+    if (this.isJSPIAvailable) global.__ruby_wasm_jspi_entry = true;
     try {
       return await body();
     } finally {
-      if (this.jspi.available) global.__ruby_wasm_jspi_entry = false;
+      if (this.isJSPIAvailable) global.__ruby_wasm_jspi_entry = false;
       this.state = "finishing";
       this.state = "idle";
     }
@@ -681,13 +682,14 @@ export class RubyVM {
    */
   evalAsync(code: string): Promise<RbValue> {
     return this.withAsyncEntry(async () => {
-      const JS = evalRbCode(this, this.privateObject(), "require 'js'; JS");
-      if (this.jspi.available) {
-        return JS.callAsyncInternal("__eval_async_rb", this.wrap(code));
+      if (this.isJSPIAvailable) {
+        return evalRbCodeAsync(this, this.privateObject(), code);
+      } else {
+        const JS = evalRbCode(this, this.privateObject(), "require 'js'; JS");
+        return this.newHostPromise((future) => {
+          JS.call("__eval_async_rb", this.wrap(code), future);
+        });
       }
-      return this.newHostPromise((future) => {
-        JS.call("__eval_async_rb", this.wrap(code), future);
-      });
     });
   }
 
@@ -721,9 +723,12 @@ export class RubyVM {
 
   private installRuntimeAwaitBridge() {
     const global: any = globalThis as any;
-    global.__ruby_wasm_await_backend = this.jspi.available ? "jspi" : "fiber";
-    global.__ruby_wasm_jspi_await = this.jspi.awaitAdapter;
     global.__ruby_wasm_jspi_entry = false;
+
+    const asyncifyEnabled = this.eval("require 'js'; JS.asyncify_enabled?").toString() === "true";
+    if (!asyncifyEnabled && !this.isJSPIAvailable) {
+      throw new Error("Asyncify is turned off but JSPI is not available");
+    }
   }
 
   newHostPromise(body: (future: RbValue) => void): Promise<RbValue> {
@@ -744,13 +749,6 @@ export class RubyVM {
 
       this.state = "suspended";
       body(future);
-    });
-  }
-
-  withSuspendedState<T>(body: () => Promise<T>): Promise<T> {
-    this.state = "suspended";
-    return body().finally(() => {
-      this.state = "running";
     });
   }
 }
@@ -841,20 +839,6 @@ export class RbValue {
     );
   }
 
-  async callAsyncInternal(callee: string, ...args: RbValue[]): Promise<RbValue> {
-    const innerArgs = args.map((arg) => arg.inner);
-    const value = await this.vm.withSuspendedState(() =>
-      callRbMethodAsync(
-        this.vm,
-        this.privateObject,
-        this.inner,
-        callee,
-        innerArgs,
-      ),
-    );
-    return new RbValue(value, this.vm, this.privateObject);
-  }
-
   /**
    * Call a given method that may call `JS::Object#await` with given arguments
    *
@@ -876,15 +860,16 @@ export class RbValue {
    */
   callAsync(callee: string, ...args: RbValue[]): Promise<RbValue> {
     return this.vm.withAsyncEntry(async () => {
-      const JS = evalRbCode(this.vm, this.privateObject, "require 'js'; JS");
-      if (this.vm.jspi.available) {
-        return JS.callAsyncInternal(
-          "__call_async_method",
-          this,
-          this.vm.wrap(callee),
-          ...args,
-        );
+      if (this.vm.isJSPIAvailable) {
+        return new RbValue(await callRbMethodAsync(
+          this.vm,
+          this.privateObject,
+          this.inner,
+          callee,
+          args.map((arg) => arg.inner),
+        ), this.vm, this.privateObject);
       }
+      const JS = evalRbCode(this.vm, this.privateObject, "require 'js'; JS");
       return this.vm.newHostPromise((future) => {
         JS.call(
           "__call_async_method",
@@ -1111,6 +1096,30 @@ function wrapRbOperation<R>(vm: RubyVM, body: () => R): R {
   }
 }
 
+async function wrapRbOperationAsync<R>(vm: RubyVM, body: () => Promise<R>): Promise<R> {
+  try {
+    return await body();
+  } catch (e) {
+    if (e instanceof RbError) {
+      throw e;
+    }
+    // All JS exceptions triggered by Ruby code are translated to Ruby exceptions,
+    // so non-RbError exceptions are unexpected.
+    try {
+      vm.guest.rbVmBugreport();
+    } catch (e) {
+      console.error("Tried to report internal Ruby VM state but failed: ", e);
+    }
+    if (e instanceof WebAssembly.RuntimeError && e.message === "unreachable") {
+      const error = new RbError(`Something went wrong in Ruby VM: ${e}`);
+      error.stack = e.stack;
+      throw error;
+    } else {
+      throw e;
+    }
+  }
+}
+
 const callRbMethod = (
   vm: RubyVM,
   privateObject: RubyVMPrivate,
@@ -1134,9 +1143,11 @@ const callRbMethodAsync = async (
   args: RbAbiValue[],
 ): Promise<RbAbiValue> => {
   const mid = vm.guest.rbIntern(callee + "\0");
-  const [value, status] = await vm.guest.rbFuncallvProtectAsync(recv, mid, args);
-  checkStatusTag(status, vm, privateObject);
-  return value;
+  return wrapRbOperationAsync(vm, async () => {
+    const [value, status] = await vm.guest.rbFuncallvProtectAsync(recv, mid, args);
+    checkStatusTag(status, vm, privateObject);
+    return value;
+  });
 };
 
 const evalRbCode = (vm: RubyVM, privateObject: RubyVMPrivate, code: string) => {
@@ -1147,25 +1158,13 @@ const evalRbCode = (vm: RubyVM, privateObject: RubyVMPrivate, code: string) => {
   });
 };
 
-function newRbPromise(
-  vm: RubyVM,
-  privateObject: RubyVMPrivate,
-  body: (future: RbValue) => void,
-): Promise<RbValue> {
-  return new Promise((resolve, reject) => {
-    const future = vm.wrap({
-      resolve,
-      reject: (error: RbValue) => {
-        const rbError = new RbError(
-          privateObject.exceptionFormatter.format(error, vm, privateObject),
-        );
-        reject(rbError);
-      },
-    });
-    body(future);
+async function evalRbCodeAsync(vm: RubyVM, privateObject: RubyVMPrivate, code: string): Promise<RbValue> {
+  return wrapRbOperationAsync(vm, async () => {
+    const [value, status] = await vm.guest.rbEvalStringProtectAsync(code + "\0");
+    checkStatusTag(status, vm, privateObject);
+    return new RbValue(value, vm, privateObject);
   });
 }
-
 /**
  * Error class thrown by Ruby execution
  */
@@ -1188,27 +1187,5 @@ export class RbFatalError extends RbError {
    */
   constructor(message: string) {
     super("Ruby Fatal Error: " + message);
-  }
-}
-
-class JspiSupport {
-  readonly available: boolean;
-  readonly awaitAdapter: ((promise: any) => Promise<{ status: "success" | "failure", value: any }>) | undefined;
-
-  constructor() {
-    const wasm = WebAssembly as any;
-    const hasSuspending = typeof wasm.Suspending === "function";
-    const hasPromising = typeof wasm.promising === "function";
-    this.available = hasSuspending && hasPromising;
-    if (this.available) {
-      this.awaitAdapter = async (promise: any) => {
-        try {
-          const value = await Promise.resolve(promise);
-          return { status: "success", value };
-        } catch (value) {
-          return { status: "failure", value };
-        }
-      };
-    }
   }
 }

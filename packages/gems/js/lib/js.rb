@@ -106,15 +106,9 @@ module JS
 
   class JspiPromiseScheduler < PromiseScheduler
     def await(promise)
-      status, value = JS.send(:__await_promise_under_jspi, promise)
-      raise JS::Error.new(value) if status == :failure
-      value
-    end
-  end
-
-  class UnsupportedPromiseScheduler < PromiseScheduler
-    def await(_promise)
-      raise AWAIT_ENTRYPOINT_ERROR
+      JS.send(:__await_promise_native, promise)
+    rescue JS::Object => e
+      raise JS::Error.new(e)
     end
   end
 
@@ -122,79 +116,31 @@ module JS
     @promise_scheduler ||= build_promise_scheduler
   end
 
-  def self.__set_await_backend(backend)
-    @promise_scheduler =
-      case backend.to_sym
-      when :fiber
-        FiberPromiseScheduler.new(Fiber.current)
-      when :jspi
-        JspiPromiseScheduler.new
-      else
-        UnsupportedPromiseScheduler.new
-      end
-  end
-
   def self.build_promise_scheduler
-    backend = asyncify_enabled? ? __await_backend : :jspi
-    __set_await_backend(backend)
-  end
-
-  def self.__undefined_like?(value)
-    return true if value.nil?
-
-    value.to_s == "undefined"
-  rescue
-    false
-  end
-
-  def self.__await_backend
-    # Runtime can set this marker from JS host side.
-    backend = JS.global[:__ruby_wasm_await_backend]
-    return :fiber if __undefined_like?(backend)
-
-    backend.to_s.to_sym
-  rescue
-    :fiber
-  end
-
-  def self.__await_promise_under_jspi(promise)
-    entry = JS.global[:__ruby_wasm_jspi_entry]
-    raise AWAIT_ENTRYPOINT_ERROR unless entry == JS::True
-
-    await_impl = JS.global[:__ruby_wasm_jspi_await]
-    raise AWAIT_ENTRYPOINT_ERROR if __undefined_like?(await_impl)
-
-    JS.__await_promise_native(promise)
+    if asyncify_enabled?
+      FiberPromiseScheduler.new(Fiber.current)
+    else
+      JspiPromiseScheduler.new
+    end
   end
 
   private
 
   def self.__eval_async_rb(rb_code, future = nil)
-    if __await_backend == :jspi
-      result = JS::Object.wrap(Kernel.eval(rb_code.to_s, TOPLEVEL_BINDING, "eval_async"))
-      if future
-        future.resolve(result)
-      else
-        result
-      end
-    else
-      self.__async(future) do
-        JS::Object.wrap(Kernel.eval(rb_code.to_s, TOPLEVEL_BINDING, "eval_async"))
-      end
+    if @promise_scheduler.is_a?(JspiPromiseScheduler)
+      raise "JS.__eval_async_rb won't be called with JSPI backend"
+    end
+
+    self.__async(future) do
+      JS::Object.wrap(Kernel.eval(rb_code.to_s, TOPLEVEL_BINDING, "eval_async"))
     end
   end
 
   def self.__call_async_method(recv, method_name, future = nil, *args)
-    if __await_backend == :jspi
-      result = recv.send(method_name.to_s, *args)
-      if future
-        future.resolve(result)
-      else
-        result
-      end
-    else
-      self.__async(future) { recv.send(method_name.to_s, *args) }
+    if @promise_scheduler.is_a?(JspiPromiseScheduler)
+      raise "JS.__call_async_method won't be called with JSPI backend"
     end
+    self.__async(future) { recv.send(method_name.to_s, *args) }
   end
 
   def self.__async(future, &block)
@@ -205,12 +151,6 @@ module JS
         future.reject JS::Object.wrap(e)
       end
       .transfer
-  end
-
-  def self.__async_jspi(future, &block)
-    future.resolve block.call
-  rescue => e
-    future.reject JS::Object.wrap(e)
   end
 end
 

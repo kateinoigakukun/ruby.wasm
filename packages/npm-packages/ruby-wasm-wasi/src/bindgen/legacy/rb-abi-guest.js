@@ -5,7 +5,7 @@ export class RbAbiGuest {
   }
   addToImports(imports) {
     if (!("canonical_abi" in imports)) imports["canonical_abi"] = {};
-    
+
     imports.canonical_abi['resource_drop_rb-abi-value'] = i => {
       this._resource0_slab.remove(i).drop();
     };
@@ -21,11 +21,11 @@ export class RbAbiGuest {
       return this._resource0_slab.insert(new RbAbiValue(i, this));
     };
   }
-  
+
   async instantiate(module, imports) {
     imports = imports || {};
     this.addToImports(imports);
-    
+
     if (module instanceof WebAssembly.Instance) {
       this.instance = module;
     } else if (module instanceof WebAssembly.Module) {
@@ -141,12 +141,12 @@ export class RbAbiValue {
     this._refcnt = 1;
     obj._registry0.register(this, wasm_val, this);
   }
-  
+
   clone() {
     this._refcnt += 1;
     return this;
   }
-  
+
   drop() {
     this._refcnt -= 1;
     if (this._refcnt !== 0)

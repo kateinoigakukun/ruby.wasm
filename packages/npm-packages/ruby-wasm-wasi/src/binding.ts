@@ -1,6 +1,6 @@
 import { RubyJsRubyRuntime } from "./bindgen/interfaces/ruby-js-ruby-runtime.js";
 import * as RbAbi from "./bindgen/legacy/rb-abi-guest.js";
-import { data_view, to_uint32 } from "./bindgen/legacy/intrinsics.js";
+import { data_view, Slab, to_uint32, utf8_encode, UTF8_ENCODED_LEN } from "./bindgen/legacy/intrinsics.js";
 
 /**
  * This interface bridges between the Ruby runtime and the JavaScript runtime
@@ -12,7 +12,6 @@ export interface Binding {
   rubyInitLoadpath(): void;
   rbEvalStringProtect(str: string): [RbAbiValue, number];
   rbFuncallvProtect(recv: RbAbiValue, mid: RbAbi.RbId, args: RbAbiValue[]): [RbAbiValue, number];
-  rbFuncallvProtectAsync(recv: RbAbiValue, mid: RbAbi.RbId, args: RbAbiValue[]): Promise<[RbAbiValue, number]>;
   rbIntern(name: string): RbAbi.RbId;
   rbErrinfo(): RbAbiValue;
   rbClearErrinfo(): void;
@@ -22,12 +21,24 @@ export interface Binding {
   rbGcDisable(): boolean;
   rbSetShouldProhibitRewind(newValue: boolean): boolean;
 
+  rbEvalStringProtectAsync(code: string): Promise<[RbAbiValue, number]>;
+  rbFuncallvProtectAsync(recv: RbAbiValue, mid: RbAbi.RbId, args: RbAbiValue[]): Promise<[RbAbiValue, number]>;
+
   setInstance(instance: WebAssembly.Instance): Promise<void>;
   addToImports(imports: WebAssembly.Imports): void;
 }
 
 // Low-level opaque representation of a Ruby value.
 export interface RbAbiValue {}
+
+interface _RbAbiGuestPrivate {
+  _exports: WebAssembly.Exports;
+  _resource0_slab: Slab;
+}
+
+interface _WebAssemblyPrivate {
+  promising(fn: (...args: any[]) => any): (...args: any[]) => Promise<any>;
+}
 
 export class LegacyBinding extends RbAbi.RbAbiGuest implements Binding {
   jspiPromising: ((fn: (...args: any[]) => any) => (...args: any[]) => Promise<any>) | undefined;
@@ -36,39 +47,41 @@ export class LegacyBinding extends RbAbi.RbAbiGuest implements Binding {
     await this.instantiate(instance);
   }
 
-  rbFuncallvProtectAsync(recv: RbAbiValue, mid: RbAbi.RbId, args: RbAbiValue[]): Promise<[RbAbiValue, number]> {
-    const self = this as any;
-    const memory = this.instance.exports.memory as WebAssembly.Memory;
-    const realloc = this.instance.exports["cabi_realloc"] as (...args: any[]) => number;
-    const wasm = WebAssembly as any;
+  async rbEvalStringProtectAsync(code: string): Promise<[RbAbiValue, number]> {
+    const self = this as unknown as _RbAbiGuestPrivate;
+    const wasm = WebAssembly as unknown as _WebAssemblyPrivate;
+    const memory = self._exports.memory;
+    const realloc = self._exports["cabi_realloc"];
+    const ptr0 = utf8_encode(code, realloc, memory);
+    const len0 = UTF8_ENCODED_LEN;
+    const ret = await wasm.promising(
+      self._exports['rb-eval-string-protect: func(str: string) -> tuple<handle<rb-abi-value>, s32>'] as (...args: any[]) => any
+    )(ptr0, len0);
+    return [self._resource0_slab.remove(data_view(memory).getInt32(ret + 0, true)), data_view(memory).getInt32(ret + 4, true)];
+  }
 
-    this.jspiPromising ||= (typeof wasm.promising === "function" ? wasm.promising.bind(wasm) : undefined);
-    if (!this.jspiPromising) {
-      throw new Error("trying to suspend without WebAssembly.promising");
+  async rbFuncallvProtectAsync(recv: RbAbiValue, mid: RbAbi.RbId, args: RbAbiValue[]): Promise<[RbAbiValue, number]> {
+    const self = this as unknown as _RbAbiGuestPrivate;
+    const memory = self._exports.memory;
+    const realloc = self._exports["cabi_realloc"] as (...args: any[]) => number;
+    const wasm = WebAssembly as unknown as _WebAssemblyPrivate;
+
+    const obj0 = recv;
+    if (!(obj0 instanceof RbAbi.RbAbiValue)) throw new TypeError('expected instance of RbAbiValue');
+    const vec2 = args;
+    const len2 = vec2.length;
+    const result2 = realloc(0, 0, 4, len2 * 4);
+    for (let i = 0; i < vec2.length; i++) {
+      const e = vec2[i];
+      const base = result2 + i * 4;
+      const obj1 = e;
+      if (!(obj1 instanceof RbAbi.RbAbiValue)) throw new TypeError('expected instance of RbAbiValue');
+      data_view(memory).setInt32(base + 0, self._resource0_slab.insert(obj1.clone()), true);
     }
-
-    const vec = args as any[];
-    const len = vec.length;
-    const ptr = realloc(0, 0, 4, len * 4);
-    for (let i = 0; i < vec.length; i++) {
-      const obj = vec[i];
-      if (!(obj instanceof RbAbi.RbAbiValue)) throw new TypeError("expected instance of RbAbiValue");
-      data_view(memory).setInt32(ptr + i * 4, self._resource0_slab.insert(obj.clone()), true);
-    }
-
-    const recvObj = recv as any;
-    if (!(recvObj instanceof RbAbi.RbAbiValue)) throw new TypeError("expected instance of RbAbiValue");
-    const exported = self._exports[
-      "rb-funcallv-protect: func(recv: handle<rb-abi-value>, mid: u32, args: list<handle<rb-abi-value>>) -> tuple<handle<rb-abi-value>, s32>"
-    ] as (...args: any[]) => number;
-    const promising = this.jspiPromising(exported);
-
-    return promising(self._resource0_slab.insert(recvObj.clone()), to_uint32(mid), ptr, len).then((ret: number) => {
-      return [
-        self._resource0_slab.remove(data_view(memory).getInt32(ret + 0, true)),
-        data_view(memory).getInt32(ret + 4, true),
-      ];
-    });
+    const ret = await wasm.promising(self._exports['rb-funcallv-protect: func(recv: handle<rb-abi-value>, mid: u32, args: list<handle<rb-abi-value>>) -> tuple<handle<rb-abi-value>, s32>'] as (...args: any[]) => any)(
+      self._resource0_slab.insert(obj0.clone()), to_uint32(mid), result2, len2
+    );
+    return [self._resource0_slab.remove(data_view(memory).getInt32(ret + 0, true)), data_view(memory).getInt32(ret + 4, true)];
   }
 }
 
@@ -96,9 +109,6 @@ export class ComponentBinding implements Binding {
   rbFuncallvProtect(recv: RbAbiValue, mid: number, args: RbAbiValue[]): [RbAbiValue, number] {
     return this.underlying.rbFuncallvProtect(recv, mid, args);
   }
-  rbFuncallvProtectAsync(recv: RbAbiValue, mid: number, args: RbAbiValue[]): Promise<[RbAbiValue, number]> {
-    return Promise.resolve(this.underlying.rbFuncallvProtect(recv, mid, args));
-  }
   rbIntern(name: string): number {
     return this.underlying.rbIntern(name);
   }
@@ -122,6 +132,13 @@ export class ComponentBinding implements Binding {
   }
   rbSetShouldProhibitRewind(newValue: boolean): boolean {
     return this.underlying.rbSetShouldProhibitRewind(newValue);
+  }
+
+  async rbEvalStringProtectAsync(code: string): Promise<[RbAbiValue, number]> {
+    throw new Error("rbEvalStringProtectAsync is not supported in the component binding");
+  }
+  async rbFuncallvProtectAsync(recv: RbAbiValue, mid: number, args: RbAbiValue[]): Promise<[RbAbiValue, number]> {
+    throw new Error("rbFuncallvProtectAsync is not supported in the component binding");
   }
 
   async setInstance(instance: WebAssembly.Instance): Promise<void> {
