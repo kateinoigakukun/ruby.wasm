@@ -185,9 +185,12 @@ class JS::TestObject < Test::Unit::TestCase
       return { takeArg() {} }
     JS
     GC.stress = true
-    obj.call(:takeArg, "1")
-    obj.call(:takeArg) {}
-    GC.stress = false
+    begin
+      obj.call(:takeArg, "1")
+      obj.call(:takeArg) {}
+    ensure
+      GC.stress = false
+    end
   end
 
   def test_new_standard_built_in_object
@@ -429,8 +432,11 @@ class JS::TestObject < Test::Unit::TestCase
 
   def test_member_set_with_stress_gc
     GC.stress = true
-    JS.global[:tmp] = "1"
-    GC.stress = false
+    begin
+      JS.global[:tmp] = "1"
+    ensure
+      GC.stress = false
+    end
   end
 
   def test_apply

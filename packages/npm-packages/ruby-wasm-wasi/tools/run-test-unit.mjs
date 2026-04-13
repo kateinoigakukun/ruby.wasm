@@ -51,32 +51,111 @@ const instantiateComponent = async (rootTestFile) => {
   return { vm };
 }
 
+const walkHostFiles = async (dir) => {
+  const names = await fs.readdir(dir);
+  const files = await Promise.all(names.map(async (name) => {
+    const full = path.join(dir, name);
+    if ((await fs.stat(full)).isDirectory()) {
+      return walkHostFiles(full);
+    }
+    return [full];
+  }));
+  return files.flat();
+};
+
+/** Fill a browser_wasi_shim Directory tree from a host directory (absolute path). */
+const populateDirectoryFromHost = async (rootDir, hostAbsPath) => {
+  const hostFiles = await walkHostFiles(hostAbsPath);
+  const writeGuestFile = (guestPosixPath, contents) => {
+    let current = rootDir;
+    const dir = path.posix.dirname(guestPosixPath);
+    const basename = path.posix.basename(guestPosixPath);
+    if (dir !== "/" && dir !== ".") {
+      for (const part of dir.replace(/^\/+/, "").split("/").filter(Boolean)) {
+        const existing = current.contents.get(part);
+        if (existing) {
+          current = existing;
+        } else {
+          const { entry: created } = current.create_entry_for_path(part, true);
+          current = created;
+        }
+      }
+    }
+    const { entry: file } = current.create_entry_for_path(basename, false);
+    file.data = contents;
+  };
+  await Promise.all(hostFiles.map(async (hostFile) => {
+    const rel = path.relative(hostAbsPath, hostFile).split(path.sep).join("/");
+    const guestPath = `/${rel}`;
+    writeGuestFile(guestPath, await fs.readFile(hostFile));
+  }));
+};
+
 const instantiateNodeWasi = async (rootTestFile) => {
   const dirname = path.dirname(new URL(import.meta.url).pathname);
-  const { binaryPath, preopens } = deriveRubySetup();
-  preopens["__root__"] = path.join(dirname, "..");
+  const { binaryPath, preopens: hostPreopens } = deriveRubySetup();
+  const preopens = { ...hostPreopens, "/__root__": path.join(dirname, "..") };
+
   const binary = await fs.readFile(binaryPath);
   const rubyModule = await WebAssembly.compile(binary);
-  const wasi = new nodeWasi.WASI({
-    stdio: "inherit",
-    args: ["ruby.wasm", rootTestFile],
-    env: {
-      ...process.env,
-      // Extend fiber stack size to be able to run test-unit
-      "RUBY_FIBER_MACHINE_STACK_SIZE": String(1024 * 1024 * 20),
-    },
-    preopens,
-    // This test runner initializes WASI and then drives Ruby from JS via
-    // vm.evalAsync(). In this setup, Node's WASI implementation throws
-    // Symbol(kExitCode) on proc_exit. Set returnOnExit to false so Node exits
-    // with the WASI status instead.
-    returnOnExit: false,
-    version: "preview1",
-  });
 
+  if (process.env.RUBY_WASM_TEST_NATIVE_NODE_WASI) {
+    const nativePreopens = { ...hostPreopens, __root__: path.join(dirname, "..") };
+    const wasi = new nodeWasi.WASI({
+      stdio: "inherit",
+      args: ["ruby.wasm", rootTestFile],
+      env: {
+        ...process.env,
+        "RUBY_FIBER_MACHINE_STACK_SIZE": String(1024 * 1024 * 20),
+      },
+      preopens: nativePreopens,
+      returnOnExit: false,
+      version: "preview1",
+    });
+    const { vm } = await RubyVM.instantiateModule({ module: rubyModule, wasip1: wasi });
+    return { vm, wasi };
+  }
+
+  /*
+   * Node's built-in WASI uses V8 fast APIs that require the central JS stack.
+   * With --experimental-wasm-jspi, suspended wasm can call imports on a
+   * secondary stack and V8 aborts (e.g. fd_write → malloc). browser_wasi_shim
+   * is pure JavaScript and stays compatible with JSPI.
+   */
+  const fds = [
+    new browserWasi.OpenFile(new browserWasi.File([])),
+    new browserWasi.OpenFile(new browserWasi.File([])),
+    new browserWasi.OpenFile(new browserWasi.File([])),
+  ];
+  for (const [guestMount, hostPath] of Object.entries(preopens)) {
+    const mount = guestMount.startsWith("/") ? guestMount : `/${guestMount}`;
+    const dir = new browserWasi.Directory(new Map());
+    await populateDirectoryFromHost(dir, hostPath);
+    fds.push(new browserWasi.PreopenDirectory(mount, dir.contents));
+  }
+
+  const env = Object.entries({
+    ...process.env,
+    "RUBY_FIBER_MACHINE_STACK_SIZE": String(1024 * 1024 * 20),
+  }).map(([key, value]) => `${key}=${value}`);
+
+  const wasi = new browserWasi.WASI(["ruby.wasm", rootTestFile], env, fds, {
+    debug: false,
+  });
+  const printer = consolePrinter({
+    stdout: (str) => process.stdout.write(str),
+    stderr: (str) => process.stderr.write(str),
+  });
   const { vm } = await RubyVM.instantiateModule({
-    module: rubyModule, wasip1: wasi,
-  })
+    module: rubyModule,
+    wasip1: wasi,
+    addToImports: (imports) => {
+      printer.addToImports(imports);
+    },
+    setMemory: (memory) => {
+      printer.setMemory(memory);
+    },
+  });
   return { vm, wasi };
 };
 

@@ -2,6 +2,13 @@ require "test-unit"
 require "js"
 
 class JS::TestAsync < Test::Unit::TestCase
+  def fiber_context_switching_supported?
+    f = Fiber.new { :ok }
+    f.resume == :ok
+  rescue NotImplementedError
+    false
+  end
+
   def test_await_promise_resolve
     promise = JS.eval("return Promise.resolve(42)")
     assert_equal 42, promise.await.to_i
@@ -43,7 +50,11 @@ class JS::TestAsync < Test::Unit::TestCase
     assert_equal 42, pac0[:promise].await.to_i
   end
 
+  # Omitted on builds with no Fiber context switching (e.g. WASI minimal); compat
+  # uses Asyncify and keeps Fiber. See no-more-asyncify design notes in ruby.wasm.
   def test_await_in_fiber
+    omit("This case explicitly needs Fiber#resume/transfer; not supported on this build") unless fiber_context_switching_supported?
+
     fiber_ended = false
     Fiber
       .new do

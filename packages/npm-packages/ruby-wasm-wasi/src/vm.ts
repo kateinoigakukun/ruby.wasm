@@ -600,9 +600,20 @@ export class RubyVM {
         const jsArgs = args.map((arg) => fromJSAbiValue(arg));
         return toJSAbiValue(Reflect.apply(fromJSAbiValue(target as any), fromJSAbiValue(thisArgument), jsArgs));
       }),
-      awaitPromise: wrapTry(async (promise) => {
-        return toJSAbiValue(await Promise.resolve(fromJSAbiValue(promise)));
-      }),
+      // Must not use wrapTry(async ...): wrapTry treats the async function's
+      // return value synchronously, so Ruby would receive a Promise handle as
+      // the resolved JS value (NaN on #to_i, rejections not mapped to failure).
+      awaitPromise: async (promise) => {
+        try {
+          const v = await Promise.resolve(fromJSAbiValue(promise));
+          return { tag: "success" as const, val: toJSAbiValue(v) };
+        } catch (e) {
+          if (e instanceof RbFatalError) {
+            throw e;
+          }
+          return { tag: "failure" as const, val: toJSAbiValue(e) };
+        }
+      },
       reflectConstruct: function (target, args) {
         throw new Error("Function not implemented.");
       },

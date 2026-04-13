@@ -4,6 +4,23 @@
 
 #include "types.h"
 
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
+VALUE rb_gc_disable_no_rest(void);
+/* Avoid GC during JS host calls: some Wasm Ruby builds can miss VALUEs that
+ * only live in C locals across the JS boundary under GC.stress. */
+#  define RB_JS_WASM_HOST_BLOCK_BEGIN               \
+    do {                                            \
+        VALUE rb_js_gc_guard_sv__ = rb_gc_disable_no_rest();
+
+#  define RB_JS_WASM_HOST_BLOCK_END                 \
+        if (!RTEST(rb_js_gc_guard_sv__))             \
+            rb_gc_enable();                         \
+    } while (0);
+#else
+#  define RB_JS_WASM_HOST_BLOCK_BEGIN do { if (1) {
+#  define RB_JS_WASM_HOST_BLOCK_END } } while (0);
+#endif
+
 // MARK: - Ruby extension
 
 #ifndef RBOOL
@@ -100,7 +117,9 @@ static VALUE _rb_js_eval_js(VALUE _, VALUE code_str) {
   rb_js_abi_host_string_t abi_str;
   rstring_to_abi_string(code_str, &abi_str);
   rb_js_abi_host_js_abi_result_t ret;
+  RB_JS_WASM_HOST_BLOCK_BEGIN
   rb_js_abi_host_eval_js(&abi_str, &ret);
+  RB_JS_WASM_HOST_BLOCK_END
   raise_js_error_if_failure(&ret);
   return jsvalue_s_new(ret.val.success);
 }
@@ -183,7 +202,12 @@ static VALUE _rb_js_global_this(VALUE _) {
 }
 
 static VALUE _rb_js_asyncify_enabled(VALUE _) {
-#ifdef RUBY_WASI_NO_ASYNCIFY
+  /*
+   * WASI builds may link Asyncify for Ruby Fiber, while promise await still uses
+   * JSPI (__await_promise_native). FiberPromiseScheduler is only for runtimes
+   * where that native path is unavailable (e.g. Emscripten).
+   */
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
   return Qfalse;
 #else
   return Qtrue;
@@ -199,7 +223,9 @@ static VALUE _rb_js_await_promise_native(VALUE _, VALUE promise) {
   }
   struct jsvalue *p = check_jsvalue(js_promise);
   rb_js_abi_host_js_abi_result_t ret;
+  RB_JS_WASM_HOST_BLOCK_BEGIN
   rb_js_abi_host_await_promise(p->abi, &ret);
+  RB_JS_WASM_HOST_BLOCK_END
   raise_js_error_if_failure(&ret);
   return jsvalue_s_new(ret.val.success);
 }
@@ -218,7 +244,9 @@ static VALUE _rb_js_obj_aref(VALUE obj, VALUE key) {
   key = rb_obj_as_string(key);
   rstring_to_abi_string(key, &key_abi_str);
   rb_js_abi_host_js_abi_result_t ret;
+  RB_JS_WASM_HOST_BLOCK_BEGIN
   rb_js_abi_host_reflect_get(p->abi, &key_abi_str, &ret);
+  RB_JS_WASM_HOST_BLOCK_END
   raise_js_error_if_failure(&ret);
   return jsvalue_s_new(ret.val.success);
 }
@@ -232,7 +260,35 @@ static VALUE _rb_js_obj_aref(VALUE obj, VALUE key) {
  *   JS.global[:Object][:foo] = "bar"
  *   p JS.global[:console][:foo] # => "bar"
  */
-static VALUE _rb_js_obj_aset(VALUE obj, VALUE key, VALUE val) {
+struct rb_js_obj_aset_params {
+  VALUE obj;
+  VALUE key;
+  VALUE val;
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
+  VALUE gc_sv;
+#endif
+};
+
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
+static VALUE
+rb_js_obj_aset_ensure_gc(VALUE v)
+{
+  struct rb_js_obj_aset_params *prm = (struct rb_js_obj_aset_params *)v;
+
+  if (!RTEST(prm->gc_sv))
+    rb_gc_enable();
+  return Qnil;
+}
+#endif
+
+static VALUE
+rb_js_obj_aset_body(VALUE v)
+{
+  struct rb_js_obj_aset_params *prm = (struct rb_js_obj_aset_params *)v;
+  VALUE obj = prm->obj;
+  VALUE key = prm->key;
+  VALUE val = prm->val;
+
   struct jsvalue *p = check_jsvalue(obj);
   VALUE rv = _rb_js_try_convert(rb_mJS, val);
   if (rv == Qnil) {
@@ -240,16 +296,32 @@ static VALUE _rb_js_obj_aset(VALUE obj, VALUE key, VALUE val) {
              "wrong argument type %s (expected JS::Object like object)",
              rb_class2name(rb_obj_class(val)));
   }
-  struct jsvalue *v = check_jsvalue(rv);
+  struct jsvalue *jval = check_jsvalue(rv);
   rb_js_abi_host_string_t key_abi_str;
   key = rb_obj_as_string(key);
   rstring_to_abi_string(key, &key_abi_str);
   rb_js_abi_host_js_abi_result_t ret;
-  rb_js_abi_host_reflect_set(p->abi, &key_abi_str, v->abi, &ret);
+  RB_GC_GUARD(rv);
+  rb_js_abi_host_reflect_set(p->abi, &key_abi_str, jval->abi, &ret);
   raise_js_error_if_failure(&ret);
   rb_js_abi_host_js_abi_value_free(&ret.val.success);
   RB_GC_GUARD(rv);
   return val;
+}
+
+static VALUE _rb_js_obj_aset(VALUE obj, VALUE key, VALUE val) {
+  struct rb_js_obj_aset_params prm;
+  prm.obj = obj;
+  prm.key = key;
+  prm.val = val;
+
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
+  prm.gc_sv = rb_gc_disable_no_rest();
+  return rb_ensure(rb_js_obj_aset_body, (VALUE)&prm, rb_js_obj_aset_ensure_gc,
+                   (VALUE)&prm);
+#else
+  return rb_js_obj_aset_body((VALUE)&prm);
+#endif
 }
 
 /*
@@ -307,12 +379,38 @@ static VALUE _rb_js_obj_hash(VALUE obj) {
  *   p JS.global.call(:parseInt, JS.eval("return '42'"))    # => 42
  *   JS.global[:console].call(:log, JS.eval("return '42'")) # => undefined
  */
-static VALUE _rb_js_obj_call(int argc, VALUE *argv, VALUE obj) {
+struct rb_js_obj_call_params {
+  int argc;
+  VALUE *argv;
+  VALUE obj;
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
+  VALUE gc_sv;
+#endif
+};
+
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
+static VALUE
+rb_js_obj_call_ensure_gc(VALUE v)
+{
+  struct rb_js_obj_call_params *prm = (struct rb_js_obj_call_params *)v;
+
+  if (!RTEST(prm->gc_sv))
+    rb_gc_enable();
+  return Qnil;
+}
+#endif
+
+static VALUE
+rb_js_obj_call_body(VALUE v)
+{
+  struct rb_js_obj_call_params *prm = (struct rb_js_obj_call_params *)v;
+  int argc = prm->argc;
+  VALUE *argv = prm->argv;
+  VALUE obj = prm->obj;
+
   struct jsvalue *p = check_jsvalue(obj);
-  if (argc == 0) {
-    rb_raise(rb_eArgError, "no method name given");
-  }
   VALUE method = _rb_js_obj_aref(obj, argv[0]);
+  RB_GC_GUARD(method);
   struct jsvalue *abi_method = check_jsvalue(method);
 
   rb_js_abi_host_list_js_abi_value_t abi_args;
@@ -333,6 +431,7 @@ static VALUE _rb_js_obj_call(int argc, VALUE *argv, VALUE obj) {
     }
     abi_args.ptr[i - 1] = borrow_js_value(check_jsvalue(arg)->abi);
     rb_ary_push(rv_args, arg);
+    RB_GC_GUARD(method);
   }
 
   if (rb_block_given_p()) {
@@ -341,15 +440,36 @@ static VALUE _rb_js_obj_call(int argc, VALUE *argv, VALUE obj) {
     abi_args.ptr[function_arguments_count - 1] =
         borrow_js_value(check_jsvalue(rb_proc)->abi);
     rb_ary_push(rv_args, rb_proc);
+    RB_GC_GUARD(method);
   }
 
   rb_js_abi_host_js_abi_result_t ret;
+  RB_GC_GUARD(method);
   rb_js_abi_host_reflect_apply(abi_method->abi, p->abi, &abi_args, &ret);
   raise_js_error_if_failure(&ret);
   VALUE result = jsvalue_s_new(ret.val.success);
   RB_GC_GUARD(rv_args);
   RB_GC_GUARD(method);
   return result;
+}
+
+static VALUE _rb_js_obj_call(int argc, VALUE *argv, VALUE obj) {
+  if (argc == 0) {
+    rb_raise(rb_eArgError, "no method name given");
+  }
+
+  struct rb_js_obj_call_params prm;
+  prm.argc = argc;
+  prm.argv = argv;
+  prm.obj = obj;
+
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
+  prm.gc_sv = rb_gc_disable_no_rest();
+  return rb_ensure(rb_js_obj_call_body, (VALUE)&prm, rb_js_obj_call_ensure_gc,
+                   (VALUE)&prm);
+#else
+  return rb_js_obj_call_body((VALUE)&prm);
+#endif
 }
 
 /*
